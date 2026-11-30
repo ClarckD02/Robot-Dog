@@ -1,38 +1,40 @@
 #!/usr/bin/env python3
 """
-PiDog color finder (v3): search for a color, stop and report it, draw a MAP of
-where it was found, and optionally walk back to the start.
+PiDog color finder (v4): PATROL-STYLE search. It walks forward continuously, like the
+patrol example, looks for the color with the camera while it walks, stops and reports
+when it sees it, draws a MAP of where it was found, and can walk back to the start.
 
-Movement follows the patrol example: stand at speed 80, walk 'forward' in
-2-step bursts at speed 98, same wait_all_done() / pause pattern.
+How it searches (this replaces the old "turn on the spot over and over" routine):
+  1. Stand, then sweep the head once (looks for the color, measures distances).
+  2. Turn toward the most open direction, then WALK forward continuously. Walking is
+     queued back-to-back like patrol, so the gait never stops and restarts.
+  3. While walking it watches the camera for the color. It stops if it sees it, or if
+     something is closer than DANGER_CM, then sweeps the head and picks a new direction.
 
 Run on the PiDog (from ~/pidog/examples):
     sudo python3 find_color.py red              # look for red, report + map, stay put
     sudo python3 find_color.py blue --return    # ...then walk back to the start
     sudo python3 find_color.py any --return     # look for ANY of the known colors
     sudo python3 find_color.py red --guard      # also stop if the IMU says it tipped over
+    sudo python3 find_color.py red --no-stream  # skip the web video stream (less CPU)
 
 Colors: red, orange, yellow, green, blue, purple (what vilib's detector knows).
-Live camera view: http://<PiDog IP>:9000/mjpg
+Live camera view: http://<PiDog IP>:9000/mjpg   (not available with --no-stream)
 
 The MAP (printed in the terminal, saved as found_map.png, and as found_color.json):
   * UP on the map is the direction the dog was FACING AT THE START.
-  * Blue line = the way out, purple line = the way back, S = start, D = where
-    the dog ended, X = the color it found, dark dots = walls/obstacles the
-    ultrasonic sensor saw during the head sweeps.
-  * Position is dead reckoning (counted steps and turns), so it is APPROXIMATE
-    and drifts. CALIBRATE CM_PER_FORWARD_STEP and DEG_PER_TURN_STEP below.
-  * X's distance comes from the ultrasonic sensor pointing at the color. If the
-    object is small or angled, the sensor may read the wall behind it instead.
-
-How "go back" works: every move is logged, and returning replays the log in
-reverse with each move undone (forward <-> backward, left <-> right).
+  * Blue line = the way out, purple line = the way back, ring = start, dot+line = where
+    the dog ended, X = the color it found, dark dots = walls/obstacles seen.
+  * Position is dead reckoning (counted steps and turns), so it is APPROXIMATE and
+    drifts. CALIBRATE CM_PER_FORWARD_STEP and DEG_PER_TURN_STEP below.
+  * X's distance comes from the ultrasonic sensor pointing at the color. If the object
+    is small or angled, the sensor may read the wall behind it instead.
 """
 import json
 import math
 import sys
 from statistics import median
-from time import sleep, strftime
+from time import monotonic, sleep, strftime
 
 from pidog import Pidog
 
@@ -45,17 +47,17 @@ from vilib import Vilib
 # ---- Tunable settings -------------------------------------------------
 KNOWN_COLORS = ['red', 'orange', 'yellow', 'green', 'blue', 'purple']
 HEAD_SWEEP = [-60, -30, 0, 30, 60]   # head yaw angles to look at (degrees)
-SETTLE_S = 0.4                       # wait after changing head angle / color
+SETTLE_S = 0.4                       # wait after turning the head
 MIN_BLOB_WIDTH = 20                  # ignore color specks smaller than this (px)
-MAX_BODY_TURNS = 8                   # body turns per spot before walking on
-TURN_STEPS = 2                       # 'turn_left' steps per body turn
-MAX_LEGS = 3                         # how many times to walk on and search again
-WALK_STEPS = 2                       # 'forward' steps per burst (patrol uses 2)
-OBSTACLE_CM = 25                     # don't walk forward if closer than this
+WALK_BURST_STEPS = 2                 # 'forward' steps per queued burst (patrol uses 2)
+MAX_WALK_STEPS = 16                  # longest walk before it stops to look around again
+MAX_SEGMENTS = 10                    # look-around + walk rounds before giving up
+DANGER_CM = 20                       # stop walking if something is closer than this
+WALK_HITS_NEEDED = 3                 # consecutive camera polls that must see the color
 STAND_SPEED = 80                     # same as the patrol example
 WALK_SPEED = 98                      # same as the patrol example
 TURN_SPEED = 98
-SETTLE_AFTER_MOVE_S = 0.3            # short pause so the body stops rocking before a scan
+SETTLE_AFTER_STOP_S = 0.3            # pause after stopping so the body stops rocking
 RESULT_FILE = 'found_color.json'
 
 # --- MAP / dead-reckoning: CALIBRATE THESE FOR YOUR DOG ---
@@ -81,8 +83,9 @@ GUARD = False     # IMU tip-over guard, off by default (set by --guard)
 # clockwise from the START direction (so UP on the map = where the dog started facing).
 pose = {'x': 0.0, 'y': 0.0, 'h': 0.0}
 path = [(0.0, 0.0, 'out')]     # points where the dog walked: (x, y, 'out' | 'back')
-obstacles = []                 # ultrasonic hits during sweeps: (x, y)
+obstacles = []                 # ultrasonic hits: (x, y)
 found = None                   # filled in when the color is found
+_active_color = None           # which color vilib is currently set to detect
 
 
 class Tipped(Exception):
@@ -170,12 +173,12 @@ def print_ascii_map():
 
     for x, y in obstacles:
         put(x, y, '#')
-    back = [(x, y) for x, y, ph in path if ph == 'back']
     for x, y, ph in path:
         if ph == 'out':
             put(x, y, '.')
-    for x, y in back:
-        put(x, y, ':')
+    for x, y, ph in path:
+        if ph == 'back':
+            put(x, y, ':')
     put(0, 0, 'S')
     put(pose['x'], pose['y'], 'D')
     if found:
@@ -185,7 +188,7 @@ def print_ascii_map():
     for row in grid:
         print('|' + ''.join(row) + '|')
     print('+' + '-' * cols + '+')
-    print(f'S start   D dog now   X found   . way out   : way back   # wall/obstacle')
+    print('S start   D dog now   X found   . way out   : way back   # wall/obstacle')
     print(f'one character = {cw:.0f} cm wide x {ch:.0f} cm tall (approximate, dead reckoning)')
 
 
@@ -209,7 +212,6 @@ def save_png():
     def P(x, y):
         return M + (x - minx) * S, M + (maxy - y) * S
 
-    # 50 cm grid with labels
     gx = math.ceil(minx / 50) * 50
     while gx <= maxx:
         d.line([P(gx, miny), P(gx, maxy)], fill=(225, 225, 225), width=1)
@@ -233,7 +235,6 @@ def save_png():
     r = math.radians(pose['h'])
     d.line([(dx, dy), (dx + 22 * math.sin(r), dy - 22 * math.cos(r))], fill=(40, 40, 40), width=3)
 
-    # start drawn as a ring (so it still shows when the dog is back on top of it)
     sx, sy = P(0, 0)
     d.ellipse([sx - 17, sy - 17, sx + 17, sy + 17], outline=(30, 170, 60), width=5)
     d.text((sx + 20, sy - 24), 'START', fill=(30, 130, 50), font=font)
@@ -250,7 +251,7 @@ def save_png():
     ly = H - LEG + 8
     d.text((M, ly), 'UP = direction the dog faced at the start.  Grid lines = 50 cm.  '
                     'Blue = way out, purple = way back.', fill='black', font=font)
-    d.text((M, ly + 16), 'S start   D(dot+line) dog now   X found   dark dots = walls/obstacles seen.  '
+    d.text((M, ly + 16), 'ring = start   dot+line = dog now   X = found   dark dots = walls/obstacles seen.  '
                          'Dead reckoning: approximate.', fill='black', font=font)
     if found:
         d.text((M, ly + 32), f"{found['color'].upper()} found {found['summary']}"
@@ -281,18 +282,115 @@ def stand_up():
     sleep(0.5)
 
 
-def move(action, steps, phase='out'):
-    speed = WALK_SPEED if action in ('forward', 'backward') else TURN_SPEED
-    my_dog.do_action(action, step_count=steps, speed=speed)
+def settle_stand():
+    """After an emergency stop, go to the same stand pose the patrol example uses."""
+    try:
+        stand = my_dog.legs_angle_calculation([[0, 80], [0, 80], [30, 75], [30, 75]])
+        my_dog.legs_move([stand], speed=70)
+    except Exception:
+        my_dog.do_action('stand', speed=STAND_SPEED)
+    my_dog.wait_all_done()
+    sleep(SETTLE_AFTER_STOP_S)
+
+
+def turn_by(deg_left):
+    """Turn the body: positive = left, negative = right (about, by calibrated steps)."""
+    steps = int(round(abs(deg_left) / DEG_PER_TURN_STEP))
+    if steps < 1:
+        return
+    action = 'turn_left' if deg_left > 0 else 'turn_right'
+    my_dog.do_action(action, step_count=steps, speed=TURN_SPEED)
     my_dog.wait_all_done()
     moves.append((action, steps))
-    update_pose(action, steps, phase)
-    sleep(SETTLE_AFTER_MOVE_S)
+    update_pose(action, steps, 'out')
+    sleep(SETTLE_AFTER_STOP_S)
     check_tilt()
+
+
+def legs_pending():
+    """Frames still queued for the legs, or None if this library version hides it.
+    (SunFounder's docs say legs_action_buffer can be read with len().)"""
+    try:
+        return len(my_dog.legs_action_buffer)
+    except Exception:
+        return None
+
+
+def walk_until(max_steps, colors):
+    """PATROL-STYLE walking: keep the leg queue topped up so the gait never stops and
+    restarts, and watch the camera and the ultrasonic sensor in the meantime.
+    Returns ('found', color) | ('danger', None) | ('done', None)."""
+    queued = 0.0                  # steps handed to the legs
+    frames_per_burst = None       # learned the first time we queue a burst
+    result, hit_color = 'done', None
+    hits = 0
+    color_i = 0
+    last_switch = monotonic()
+    set_color(colors[0])
+    while True:
+        pend = legs_pending()
+        if pend is None:
+            low = my_dog.is_legs_done()
+        elif frames_per_burst:
+            low = pend <= frames_per_burst          # keep ~2 bursts queued ahead
+        else:
+            low = pend == 0
+        if queued < max_steps and low:
+            before = pend or 0
+            my_dog.do_action('forward', step_count=WALK_BURST_STEPS, speed=WALK_SPEED)
+            queued += WALK_BURST_STEPS
+            if frames_per_burst is None:
+                after = legs_pending()
+                if after is not None and after - before > 0:
+                    frames_per_burst = after - before
+
+        d = my_dog.read_distance()
+        if 0 < d < DANGER_CM:
+            obstacles.append(world_point(d, 0))
+            result = 'danger'
+            break
+
+        if len(colors) > 1 and monotonic() - last_switch > 0.5:
+            color_i = (color_i + 1) % len(colors)   # 'any': take turns looking for each color
+            set_color(colors[color_i])
+            last_switch, hits = monotonic(), 0
+        if color_visible():
+            hits += 1
+            if hits >= WALK_HITS_NEEDED:
+                result, hit_color = 'found', colors[color_i]
+                break
+        else:
+            hits = 0
+
+        if queued >= max_steps and (my_dog.is_legs_done() if pend is None else pend == 0):
+            break
+        sleep(0.05)
+
+    # How many steps actually happened? (read the queue BEFORE stopping)
+    if result == 'done':
+        executed = queued
+    else:
+        remaining = legs_pending()
+        if remaining is not None and frames_per_burst:
+            executed = max(0.0, queued - remaining / (frames_per_burst / WALK_BURST_STEPS))
+            my_dog.body_stop()
+        else:
+            my_dog.body_stop()
+            executed = max(0.0, queued - WALK_BURST_STEPS)
+        settle_stand()
+    n = int(round(executed))
+    if n >= 1:
+        moves.append(('forward', n))
+        update_pose('forward', n, 'out')
+    check_tilt()
+    return result, hit_color
 
 
 # ---------------------------------------------------------------- vision ------
 def set_color(color):
+    global _active_color
+    if color == _active_color:
+        return
     if hasattr(Vilib, 'color_detect'):
         Vilib.color_detect(color)
     elif hasattr(Vilib, 'color_detect_switch'):
@@ -301,6 +399,7 @@ def set_color(color):
         print('No color detection method found. Available Vilib methods:')
         print([m for m in dir(Vilib) if 'color' in m.lower() or 'detect' in m.lower()])
         raise SystemExit(1)
+    _active_color = color
 
 
 def color_visible():
@@ -318,24 +417,41 @@ def seen_stable(checks=5, delay=0.1):
     return hits >= 3
 
 
-def look_for(colors):
-    """Sweep the head. Returns (color, head_yaw) of the first hit, or None.
-    At each head angle it also takes an ultrasonic reading to mark walls on the map."""
+def look_around(colors):
+    """Sweep the head. Returns ((color, yaw) or None, [(yaw, distance), ...]).
+    Also takes an ultrasonic reading at each angle (used for the map and to pick
+    the most open direction)."""
+    dists = []
     for yaw in HEAD_SWEEP:
         my_dog.head_move([[yaw, 0, 0]], immediately=True, speed=80)
         my_dog.wait_head_done()
         sleep(SETTLE_S)
         dist = measure_distance()
+        dists.append((yaw, dist))
         if 0 < dist < MAX_RANGE_CM:
             obstacles.append(world_point(dist, yaw))
         for color in colors:
             set_color(color)
-            sleep(SETTLE_S)
+            sleep(0.15)                       # let vilib switch colors
             if seen_stable():
-                return color, yaw
+                return (color, yaw), dists
     my_dog.head_move([[0, 0, 0]], immediately=True, speed=80)
     my_dog.wait_head_done()
-    return None
+    return None, dists
+
+
+def choose_direction(dists):
+    """Yaw (degrees, + = left) of the most open direction, preferring straight ahead.
+    Returns 180 if the dog is boxed in (turn around)."""
+    best_yaw, best_score, best_dist = 0, -1e9, 0
+    for yaw, dist in dists:
+        eff = MAX_RANGE_CM if dist < 0 else min(dist, MAX_RANGE_CM)   # -1 = no echo = open
+        score = eff - 0.3 * abs(yaw)
+        if score > best_score:
+            best_yaw, best_score, best_dist = yaw, score, eff
+    if best_dist < DANGER_CM * 1.5:
+        return 180
+    return best_yaw
 
 
 def led(mode, color, bps):
@@ -347,20 +463,21 @@ def led(mode, color, bps):
 
 
 def search(colors):
-    for leg in range(MAX_LEGS + 1):
-        print(f'Searching from spot {leg + 1} of {MAX_LEGS + 1}...')
-        for _ in range(MAX_BODY_TURNS + 1):
-            hit = look_for(colors)
-            if hit:
-                return hit
-            move('turn_left', TURN_STEPS)
-        if leg < MAX_LEGS:
-            d = my_dog.read_distance()
-            if 0 < d < OBSTACLE_CM:
-                print(f'Something is {d:.0f} cm ahead, turning instead of walking.')
-                move('turn_left', TURN_STEPS * 2)
-            else:
-                move('forward', WALK_STEPS)
+    for seg in range(MAX_SEGMENTS):
+        print(f'Round {seg + 1}/{MAX_SEGMENTS}: looking around...')
+        hit, dists = look_around(colors)
+        if hit:
+            return hit
+        yaw = choose_direction(dists)
+        if yaw:
+            print(f'  turning {"left" if yaw > 0 else "right"} about {abs(yaw)} degrees toward open space')
+            turn_by(yaw)
+        print('  walking...')
+        result, color = walk_until(MAX_WALK_STEPS, colors)
+        if result == 'found':
+            return color, 0               # head is centered while walking
+        if result == 'danger':
+            print('  something close ahead, stopping to look again')
     return None
 
 
@@ -368,7 +485,7 @@ def report(color, yaw):
     """Stop, work out where the color is, announce it."""
     global found
     my_dog.body_stop()
-    dist = measure_distance(5)                  # head is still pointing at the color
+    dist = measure_distance(5)                  # head is pointing at the color
     known = 0 < dist <= MAX_RANGE_CM
     fx, fy = world_point(dist if known else UNKNOWN_DISTANCE_DRAW_CM, yaw)
     found = {'color': color, 'head_yaw': yaw,
@@ -402,7 +519,7 @@ def go_back():
         my_dog.do_action(inv, step_count=steps, speed=speed)
         my_dog.wait_all_done()
         update_pose(inv, steps, 'back')
-        sleep(SETTLE_AFTER_MOVE_S)
+        sleep(SETTLE_AFTER_STOP_S)
         check_tilt()
     moves.clear()
     my_dog.head_move([[0, 0, 0]], immediately=True, speed=80)
@@ -416,6 +533,7 @@ def main():
     args = [a.lower() for a in sys.argv[1:]]
     want_return = '--return' in args
     GUARD = '--guard' in args
+    stream = '--no-stream' not in args
     names = [a for a in args if not a.startswith('--')]
     target = names[0] if names else 'red'
     if target != 'any' and target not in KNOWN_COLORS:
@@ -424,7 +542,8 @@ def main():
     colors = KNOWN_COLORS if target == 'any' else [target]
 
     Vilib.camera_start(vflip=False, hflip=False)
-    Vilib.display(local=True, web=True)
+    if stream:
+        Vilib.display(local=True, web=True)
     sleep(0.5)
     stand_up()
     led('breath', 'white', 0.5)
