@@ -62,7 +62,9 @@ DANGER_HITS = 2                      # consecutive close readings needed (ignore
 WALK_HITS_NEEDED = 3                 # consecutive camera polls that must see the color
 STAND_SPEED = 80                     # same as the patrol example
 WALK_SPEED = 98                      # same as the patrol example
-TURN_SPEED = 98
+TURN_SPEED = 85                      # slower than walking: turning is where it tips
+TURN_CHUNK_STEPS = 2                 # turn this many steps, then pause
+TURN_PAUSE_S = 0.4                   # pause between chunks so the body stops rocking
 SETTLE_AFTER_STOP_S = 0.3            # pause after stopping so the body stops rocking
 RESULT_FILE = 'found_color.json'
 
@@ -307,12 +309,15 @@ def turn_by(deg_left):
     if steps < 1:
         return
     action = 'turn_left' if deg_left > 0 else 'turn_right'
-    my_dog.do_action(action, step_count=steps, speed=TURN_SPEED)
-    my_dog.wait_all_done()
-    moves.append((action, steps))
-    update_pose(action, steps, 'out')
-    sleep(SETTLE_AFTER_STOP_S)
-    check_tilt()
+    while steps > 0:                          # short chunks, pausing in between, so it can't build up a wobble
+        n = min(TURN_CHUNK_STEPS, steps)
+        my_dog.do_action(action, step_count=n, speed=TURN_SPEED)
+        my_dog.wait_all_done()
+        moves.append((action, n))
+        update_pose(action, n, 'out')
+        steps -= n
+        sleep(TURN_PAUSE_S)
+        check_tilt()
 
 
 def legs_pending():
