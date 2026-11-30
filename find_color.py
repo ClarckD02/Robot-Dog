@@ -17,6 +17,11 @@ Run on the PiDog (from ~/pidog/examples):
     sudo python3 find_color.py any --return     # look for ANY of the known colors
     sudo python3 find_color.py red --guard      # also stop if the IMU says it tipped over
     sudo python3 find_color.py red --no-stream  # skip the web video stream (less CPU)
+    sudo python3 find_color.py red --no-camera  # WALK TEST: no camera at all, just walks and
+                                                # avoids obstacles like patrol (never finds color)
+    sudo python3 find_color.py red --watch-while-walking
+                                                # keep color detection ON while walking
+                                                # (default: detection is off while walking, on while looking)
 
 Colors: red, orange, yellow, green, blue, purple (what vilib's detector knows).
 Live camera view: http://<PiDog IP>:9000/mjpg   (not available with --no-stream)
@@ -50,9 +55,10 @@ HEAD_SWEEP = [-60, -30, 0, 30, 60]   # head yaw angles to look at (degrees)
 SETTLE_S = 0.4                       # wait after turning the head
 MIN_BLOB_WIDTH = 20                  # ignore color specks smaller than this (px)
 WALK_BURST_STEPS = 2                 # 'forward' steps per queued burst (patrol uses 2)
-MAX_WALK_STEPS = 16                  # longest walk before it stops to look around again
+MAX_WALK_STEPS = 30                  # longest walk before it stops to look around again
 MAX_SEGMENTS = 10                    # look-around + walk rounds before giving up
-DANGER_CM = 20                       # stop walking if something is closer than this
+DANGER_CM = 15                       # stop walking if something is closer than this (patrol uses 15)
+DANGER_HITS = 2                      # consecutive close readings needed (ignores one-off spikes)
 WALK_HITS_NEEDED = 3                 # consecutive camera polls that must see the color
 STAND_SPEED = 80                     # same as the patrol example
 WALK_SPEED = 98                      # same as the patrol example
@@ -78,6 +84,8 @@ my_dog = Pidog()
 sleep(0.1)
 moves = []        # every body move taken: (action, step_count)
 GUARD = False     # IMU tip-over guard, off by default (set by --guard)
+CAMERA = True     # False with --no-camera (walk test)
+WATCH = False     # True with --watch-while-walking
 
 # Dead-reckoned pose. x = east, y = north (cm); h = compass heading in degrees,
 # clockwise from the START direction (so UP on the map = where the dog started facing).
@@ -316,7 +324,7 @@ def legs_pending():
         return None
 
 
-def walk_until(max_steps, colors):
+def walk_until(max_steps, colors, watch=False):
     """PATROL-STYLE walking: keep the leg queue topped up so the gait never stops and
     restarts, and watch the camera and the ultrasonic sensor in the meantime.
     Returns ('found', color) | ('danger', None) | ('done', None)."""
@@ -324,9 +332,13 @@ def walk_until(max_steps, colors):
     frames_per_burst = None       # learned the first time we queue a burst
     result, hit_color = 'done', None
     hits = 0
+    close_hits = 0
     color_i = 0
     last_switch = monotonic()
-    set_color(colors[0])
+    if watch:
+        set_color(colors[0])
+    else:
+        detect_off()          # no color detection while walking = same load as patrol
     while True:
         pend = legs_pending()
         if pend is None:
@@ -346,15 +358,19 @@ def walk_until(max_steps, colors):
 
         d = my_dog.read_distance()
         if 0 < d < DANGER_CM:
-            obstacles.append(world_point(d, 0))
-            result = 'danger'
-            break
+            close_hits += 1
+            if close_hits >= DANGER_HITS:
+                obstacles.append(world_point(d, 0))
+                result = 'danger'
+                break
+        else:
+            close_hits = 0
 
-        if len(colors) > 1 and monotonic() - last_switch > 0.5:
+        if watch and len(colors) > 1 and monotonic() - last_switch > 0.5:
             color_i = (color_i + 1) % len(colors)   # 'any': take turns looking for each color
             set_color(colors[color_i])
             last_switch, hits = monotonic(), 0
-        if color_visible():
+        if watch and color_visible():
             hits += 1
             if hits >= WALK_HITS_NEEDED:
                 result, hit_color = 'found', colors[color_i]
@@ -387,10 +403,35 @@ def walk_until(max_steps, colors):
 
 
 # ---------------------------------------------------------------- vision ------
+_warned_no_off = False
+
+
+def detect_off():
+    """Turn color detection off while walking, so the camera thread has less to do.
+    (vilib has had `close_color_detection`; some versions use `color_detect_switch`.)"""
+    global _active_color, _warned_no_off
+    if not CAMERA or _active_color is None:
+        return
+    for name in ('close_color_detection', 'color_detect_switch'):
+        fn = getattr(Vilib, name, None)
+        if fn is None:
+            continue
+        try:
+            fn(False) if name == 'color_detect_switch' else fn()
+            _active_color = None
+            return
+        except Exception:
+            pass
+    if not _warned_no_off:
+        _warned_no_off = True
+        print('Note: this vilib has no way to switch color detection off; it stays on while walking.')
+
+
 def set_color(color):
     global _active_color
-    if color == _active_color:
+    if not CAMERA or color == _active_color:
         return
+    was_off = _active_color is None
     if hasattr(Vilib, 'color_detect'):
         Vilib.color_detect(color)
     elif hasattr(Vilib, 'color_detect_switch'):
@@ -400,6 +441,8 @@ def set_color(color):
         print([m for m in dir(Vilib) if 'color' in m.lower() or 'detect' in m.lower()])
         raise SystemExit(1)
     _active_color = color
+    if was_off:
+        sleep(0.5)           # let fresh frames arrive so old results aren't mistaken for a hit
 
 
 def color_visible():
@@ -430,7 +473,7 @@ def look_around(colors):
         dists.append((yaw, dist))
         if 0 < dist < MAX_RANGE_CM:
             obstacles.append(world_point(dist, yaw))
-        for color in colors:
+        for color in (colors if CAMERA else []):
             set_color(color)
             sleep(0.15)                       # let vilib switch colors
             if seen_stable():
@@ -473,7 +516,7 @@ def search(colors):
             print(f'  turning {"left" if yaw > 0 else "right"} about {abs(yaw)} degrees toward open space')
             turn_by(yaw)
         print('  walking...')
-        result, color = walk_until(MAX_WALK_STEPS, colors)
+        result, color = walk_until(MAX_WALK_STEPS, colors, WATCH and CAMERA)
         if result == 'found':
             return color, 0               # head is centered while walking
         if result == 'danger':
@@ -529,10 +572,12 @@ def go_back():
 
 
 def main():
-    global GUARD
+    global GUARD, CAMERA, WATCH
     args = [a.lower() for a in sys.argv[1:]]
     want_return = '--return' in args
     GUARD = '--guard' in args
+    CAMERA = '--no-camera' not in args
+    WATCH = '--watch-while-walking' in args
     stream = '--no-stream' not in args
     names = [a for a in args if not a.startswith('--')]
     target = names[0] if names else 'red'
@@ -541,10 +586,13 @@ def main():
         raise SystemExit(1)
     colors = KNOWN_COLORS if target == 'any' else [target]
 
-    Vilib.camera_start(vflip=False, hflip=False)
-    if stream:
-        Vilib.display(local=True, web=True)
-    sleep(0.5)
+    if CAMERA:
+        Vilib.camera_start(vflip=False, hflip=False)
+        if stream:
+            Vilib.display(local=False, web=True)   # local=False: no on-screen window loop
+        sleep(0.5)
+    else:
+        print('WALK TEST: camera is off, so it cannot find the color; it only walks and avoids obstacles.')
     stand_up()
     led('breath', 'white', 0.5)
     print(f'Looking for: {target}' + ('  (will return to start)' if want_return else ''))
@@ -570,10 +618,10 @@ def main():
     except Exception as e:
         print(f'\033[31mERROR: {e}\033[m')
     finally:
-        Vilib.camera_close()
+        if CAMERA:
+            Vilib.camera_close()
         my_dog.close()
 
 
 if __name__ == '__main__':
     main()
-    
